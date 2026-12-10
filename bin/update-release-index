@@ -1,13 +1,18 @@
 #!/bin/sh
 
-# Regenerates `packages.txt` from the `.pkg.tar.zst` assets of the `continuous`
-# release and uploads it back to the same release.
+# Regenerates `packages.txt` and `checksums.txt` from the `.pkg.tar.zst` assets
+# of the `continuous` release and uploads them back to the same release.
+#
+#   packages.txt   one download url per line
+#   checksums.txt  one line per package in the `sha256sum` format:
+#                  <sha256>  <package file name>
+#                  the sha256 is the digest GitHub computed for the asset
 #
 # Optional env vars:
 #   GITHUB_REPOSITORY  (default: pkgforge-dev/archlinux-pkgs-debloated)
 #   RELEASE_TAG        (default: continuous)
-#   OUT_DIR            directory to write packages.txt into
-#   DRY_RUN=1          generate packages.txt without uploading
+#   OUT_DIR            directory to write packages.txt and checksums.txt into
+#   DRY_RUN=1          generate the files without uploading
 
 set -eu
 
@@ -20,17 +25,35 @@ trap 'rm -rf "$WORKDIR"' INT TERM EXIT
 OUT_DIR=${OUT_DIR:-$WORKDIR}
 mkdir -p "$OUT_DIR"
 
-gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].url' \
-	| grep '\.pkg\.tar\.zst$' \
-	| LC_ALL=C sort -u > "$OUT_DIR/packages.txt"
+# both files are derived from this one list, so they always match each other
+gh release view "$TAG" --repo "$REPO" --json assets --jq '
+	.assets[]
+	| select(.name | endswith(".pkg.tar.zst"))
+	| "\(.url) \(.digest // "" | ltrimstr("sha256:"))"' |
+	LC_ALL=C sort -u >"$WORKDIR/assets.txt"
 
-if [ ! -s "$OUT_DIR/packages.txt" ]; then
+if [ ! -s "$WORKDIR/assets.txt" ]; then
 	>&2 echo "ERROR: no .pkg.tar.zst assets found in $REPO@$TAG"
 	exit 1
 fi
 
-echo "Generated packages.txt ($(wc -l < "$OUT_DIR/packages.txt") entries)"
+# never publish a package without its sha256
+LINE_REGEX='^https://[^ ]+\.pkg\.tar\.zst [0-9a-f]{64}$'
+if grep -qvE "$LINE_REGEX" "$WORKDIR/assets.txt"; then
+	>&2 echo "ERROR: assets without a valid sha256 digest in $REPO@$TAG:"
+	>&2 grep -vE "$LINE_REGEX" "$WORKDIR/assets.txt"
+	exit 1
+fi
+
+cut -d ' ' -f 1 "$WORKDIR/assets.txt" >"$OUT_DIR/packages.txt"
+while read -r url sha256; do
+	printf '%s  %s\n' "$sha256" "${url##*/}"
+done <"$WORKDIR/assets.txt" >"$OUT_DIR/checksums.txt"
+
+echo "Generated packages.txt and checksums.txt ($(wc -l <"$OUT_DIR/packages.txt") entries)"
 
 if [ "$DRY_RUN" != 1 ]; then
+	# checksums first, so a package in the index always has its checksum
+	gh release upload "$TAG" "$OUT_DIR/checksums.txt" --repo "$REPO" --clobber
 	gh release upload "$TAG" "$OUT_DIR/packages.txt" --repo "$REPO" --clobber
 fi
